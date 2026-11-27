@@ -220,19 +220,13 @@
     add(card, add(el('div', 'row total'), el('span', 'net', 'お振込額'), el('span', 'v net', yen(s.net))));
     add(app, card);
 
-    // ④ 今年の歩み（支給日の年ごと）
+    // ④ その年の給与（支給日の年ごと）：月ごとのお振込額と合計だけ
     var year = String(s.payDate).slice(0, 4);
-    var ys = d.slips.filter(function (x) { return String(x.payDate).slice(0, 4) === year; }).slice().reverse();
-    var sum = ys.reduce(function (a, x) { return a + Number(x.gross); }, 0);
-    var top = Math.max.apply(null, ys.map(function (x) { return x.gross; }).concat([1]));
-    var bars = el('div', 'years'), labs = el('div', 'ylab');
-    ys.forEach(function (x) { var b = el('div', 'ybar' + (x.ym === s.ym ? ' on' : '')); b.style.height = Math.max(4, Math.round(x.gross / top * 100)) + '%'; b.title = ymLabel(x.ym) + ' ' + yen(x.gross); bars.appendChild(b); labs.appendChild(el('span', null, Number(String(x.ym).slice(5)) + '月')); });
-    var totals = {};
-    d.slips.forEach(function (x) { (x.work || []).filter(countable).forEach(function (w) { var k = w.name + '|' + w.unit; totals[k] = totals[k] || { name: w.name, unit: w.unit, qty: 0 }; totals[k].qty += Number(w.qty); }); });
-    var tl = el('div');
-    Object.keys(totals).forEach(function (k) { var t = totals[k]; add(tl, add(el('div', 'row'), el('span', null, t.name), el('span', 'v', qty(t.qty) + t.unit))); });
-    add(app, add(el('div', 'card'), el('h2', null, year + '年の歩み'), el('div', 'note', year + '年にお支払いした支給額の合計'), el('div', 'big', yen(sum)), bars, labs,
-                 Object.keys(totals).length ? el('div', 'sec', 'これまでの通算（ポータルで見られる月の合計）') : null, tl));
+    var ys = d.slips.filter(function (x) { return String(x.payDate).slice(0, 4) === year; });
+    var yc = add(el('div', 'card'), el('h2', null, year + '年の給与'));
+    ys.forEach(function (x) { add(yc, add(el('div', 'row' + (x.ym === s.ym ? ' cur' : '')), el('span', null, ymLabel(x.ym) + '分（' + mdLabel(x.payDate) + ' 振込）'), el('span', 'v', yen(x.net)))); });
+    add(yc, add(el('div', 'row total'), el('span', null, '合計'), el('span', 'v', yen(ys.reduce(function (a, x) { return a + Number(x.net); }, 0)))));
+    add(app, yc);
 
     // ⑤ 速報
     if (d.prelim) add(app, prelimCard(d.prelim));

@@ -52,3 +52,4 @@ input { width:100%; font-size:16px; padding:12px; border:1px solid var(--line); 
 .ok { background:#e8f6ef; color:#1d6b47; }
 .linkbtn { display:block; margin:14px auto 0; background:none; border:none; color:var(--navy); text-decoration:underline; font-size:14px; cursor:pointer; }
 footer { text-align:center; font-size:11px; color:var(--sub); margin-top:24px; }
+.row.cur { font-weight:700; color:var(--navy); }
