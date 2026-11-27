@@ -1,0 +1,9 @@
+# 環境ごとの設定（スプレッドシートの ID・管理者のメールなど）は公開しない
+api/00_env.gs
+*.env
+.env*
+# ローカルの出力・依存
+node_modules/
+.DS_Store
+*.log
+.playwright-mcp/
