@@ -1,9 +1,9 @@
-# web/ だけを GitHub Pages に公開する（api/・tests/ は公開しない）
+# GitHub Pages に配信するのは web/ だけ（api/・tests/ はリポジトリ上でソースとして見える）
 name: Pages
 on:
   push:
     branches: [main]
-    paths: ['web/**', '.github/workflows/pages.yml']
+    paths: ['web/**', 'api/**', 'tests/**', '.github/workflows/pages.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node tests/pbkdf2.test.js && node tests/api.test.js
+      - run: node tests/pbkdf2.test.js && node tests/api.test.js && node tests/public_scan.test.js
   deploy:
     needs: test
     runs-on: ubuntu-latest

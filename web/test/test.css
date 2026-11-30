@@ -1,0 +1,10 @@
+.testbar { background:#fff3dc; color:#6b4600; font-size:13px; padding:8px 16px; text-align:center; border-bottom:1px solid #f0d9a8; font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",Meiryo,sans-serif; }
+.testbar a { color:#6b4600; margin-left:8px; }
+body.adminbg { margin:0; background:#f5f6fa; }
+.awrap { max-width:1240px; margin:0 auto; padding:16px; }
+.tl { max-width:640px; margin:0 auto; padding:24px 16px; font-family:-apple-system,BlinkMacSystemFont,"Hiragino Sans","Noto Sans JP",Meiryo,sans-serif; color:#1f2430; }
+.tl h1 { color:#1c2e54; font-size:22px; }
+.tcard { display:block; background:#fff; border:1px solid #e3e6ee; border-radius:14px; padding:16px; margin:12px 0; color:#1f2430; text-decoration:none; }
+.tcard strong { display:block; color:#1c2e54; font-size:16px; margin-bottom:4px; }
+.tcard span { font-size:13px; color:#5f6673; }
+.tcard:hover { border-color:#2d4a86; }

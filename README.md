@@ -35,6 +35,18 @@ web/（GitHub Pages）  ──fetch（POST, text/plain, JSON）──▶  api/�
 - **実行アカウント**：API は管理者アカウントとして動きます。コードはポータル用データしか開きませんが、アカウントの権限そのものを絞っているわけではありません。
 - **応答時間**：設定リンクの要求は、登録がある場合だけメール送信の分だけ遅くなります（文言は同じ）。
 
+## 管理者ダッシュボード・テストページ
+
+- **管理者ダッシュボード**：画面は `web/admin/`（データを持たない）。本番では、管理用の別システム（非公開の管理コンソール）のメニューからダイアログとして開き、そこで給与管理者だけがデータを取得します。**講師用の API（`api/`）には管理者用の操作を一切置いていません**（講師のセッションやトークンからは届かない）。
+- **テストページ**：`web/test/`。架空のデータ（`dummy-data.js`、講師IDは本番と違う `X＋数字`）と、ページ内だけで答える偽の API（`mock-api.js`）で動きます。CSP で外部への通信を禁止しています（`connect-src 'none'`）。
+  - 一覧：https://ahmadtanzeel.github.io/sss-payroll-portal/test/
+- **公開前の点検**：`node tests/public_scan.test.js --git`（作業中のファイルと、push する予定の差分の両方に、メール・本番の講師ID・Google のファイルID・秘密鍵などが無いことを確認）。GitHub Actions でも毎回実行します。
+
+## 運用の前提（セキュリティ）
+
+- 管理コンソール・ポータル用データ・講師給与の共有ドライブは、給与管理者だけが開ける状態を保つ（2026-11-30 確認：管理者2名のみ）。
+- 講師IDは再利用しない（明細は講師IDで本人にひも付くため、別の人に同じIDを割り当てると前の人の明細が見えてしまう）。
+
 ## ファイル
 
 | パス | 内容 |
@@ -45,7 +57,9 @@ web/（GitHub Pages）  ──fetch（POST, text/plain, JSON）──▶  api/�
 | `api/pbkdf2.gs` | PBKDF2-HMAC-SHA256（Apps Script に無いため純粋な JS で実装） |
 | `api/appsscript.json` | Apps Script の設定（Web アプリ：デプロイした管理者として実行・全員がアクセス可） |
 | `api/00_env.gs` | **リポジトリに入れない**。環境ごとに自動生成（ポータル用データの ID・管理者のメール） |
-| `tests/` | Node で動く単体テスト（`node tests/pbkdf2.test.js`、`node tests/api.test.js`） |
+| `web/admin/` | 管理者ダッシュボードの画面（CSS・JS。データは持たない） |
+| `web/test/` | テストページ（架空データ・偽の API） |
+| `tests/` | Node で動く単体テスト（`node tests/pbkdf2.test.js`、`node tests/api.test.js`）と公開前の点検（`node tests/public_scan.test.js`） |
 
 ## 公開・更新の手順（管理者）
 
