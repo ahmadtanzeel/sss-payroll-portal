@@ -7,9 +7,8 @@
   var app = document.getElementById('app');
   var API = window.PORTAL_API;
   var session = '';            // ログインはこのタブのメモリだけ（閉じたらログアウト）
-  var who = '';                // ログインしたメールアドレス（パスワード管理アプリの識別用。画面のメモリだけ）
   var epoch = 0;               // ログアウトなどで進める。古い応答は捨てる
-  var busy = false;            // パスワード変更・ログアウトを同時に動かさない
+  var busy = false;            // ログアウト中は画面操作を抑止
   var DED_NOTE = { '所得税': '国に納める税金（毎月の概算）', '住民税': 'お住まいの市区町村に納める税金', '厚生年金': '将来の年金のための保険料', '健康保険': '病院にかかるときのための保険料', '雇用保険': '失業などに備える保険料' };
   var PW_MIN = 12;
 
@@ -22,7 +21,6 @@
   function countable(w) { return w && w.unit !== '式'; }
   function qty(n) { return Number(n) % 1 === 0 ? String(Number(n)) : String(Math.round(Number(n) * 10) / 10); }
   function clear() { while (app.firstChild) app.removeChild(app.firstChild); }
-  function normMail(s) { return String(s || '').trim().toLowerCase(); }
   function msgBox(text, kind) { return el('div', 'msg' + (kind ? ' ' + kind : ''), text); }
   function input(type, placeholder, auto, name) { var i = el('input'); i.type = type; i.placeholder = placeholder || ''; if (auto) i.autocomplete = auto; if (name) { i.name = name; i.id = name; } i.setAttribute('aria-label', placeholder || ''); return i; }
   /** 入力欄をフォームにまとめる（パスワード管理アプリが保存できるように）。送信は JS で行い、ページは移動しない */
@@ -56,7 +54,7 @@
       api({ action: 'login', email: mail.value, password: pw.value }, function (r) {
         btn.disabled = false;
         if (!r.ok) { pw.value = ''; msg.appendChild(msgBox(r.message, 'err')); return; }
-        session = r.session; who = normMail(mail.value); load();
+        session = r.session; load();
       });
     });
     var first = el('button', 'linkbtn', '初めての方・パスワードを忘れた方はこちら'); first.type = 'button';
@@ -68,6 +66,7 @@
   }
 
   function requestForm() {
+    epoch++;
     clear(); setHeader(false);
     var card = el('div', 'card');
     var mail = input('email', 'メールアドレス', 'email', 'email');
@@ -77,7 +76,9 @@
       btn.disabled = true; msg.textContent = '';
       api({ action: 'requestSetup', email: mail.value }, function (r) { btn.disabled = false; msg.appendChild(msgBox(r.message, r.ok ? 'ok' : 'err')); });
     };
-    var back = el('button', 'linkbtn', 'ログイン画面に戻る'); back.type = 'button'; back.onclick = function () { loginForm(''); };
+    var back = el('button', 'linkbtn', session ? '明細に戻る' : 'ログイン画面に戻る');
+    back.type = 'button';
+    back.onclick = function () { if (session) load(); else loginForm(''); };
     add(card, el('h2', null, 'パスワードを設定する'), el('p', 'note', '事務局に登録しているメールアドレスを入れてください。パスワード設定用のリンクをお送りします（30分間有効）。'), mail, btn, msg, back);
     add(app, card);
   }
@@ -114,34 +115,6 @@
     add(app, card);
   }
 
-  function changeForm() {
-    clear();
-    var card = el('div', 'card');
-    var cur = input('password', '今のパスワード', 'current-password', 'current-password');
-    var user = input('email', 'メールアドレス', 'username', 'username'); user.value = who; user.readOnly = true; user.className = 'hidden';
-    var f = newPasswordFields();
-    var btn = el('button', 'btn', '変更する'); btn.type = 'submit';
-    var msg = el('div');
-    var form = formOf(function () {
-      if (btn.disabled || busy) return;
-      msg.textContent = '';
-      var bad = f.check(); if (bad) { msg.appendChild(msgBox(bad, 'err')); return; }
-      btn.disabled = true; busy = true;
-      api({ action: 'changePassword', session: session, current: cur.value, password: f.p1.value }, function (r) {
-        btn.disabled = false; busy = false;
-        if (!r.ok) {
-          if (r.relogin) return loginForm(r.message, 'err');
-          if (r.network) return loginForm('通信が途切れました。変更できている場合があります。新しいパスワードでログインしてみて、だめなら今のパスワードでログインしてください。', 'err');
-          msg.appendChild(msgBox(r.message, 'err')); return;
-        }
-        session = r.session; load('パスワードを変更しました。ほかの端末のログインは終了しました。');
-      });
-    });
-    var back = el('button', 'linkbtn', '明細に戻る'); back.type = 'button'; back.onclick = function () { load(); };
-    add(card, el('h2', null, 'パスワード変更'), add(form, user, cur, f.p1, f.p2, f.hint, btn), msg, back);
-    add(app, card);
-  }
-
   function load(notice) {
     if (!session) return loginForm('');
     clear(); add(app, el('div', 'center', '読み込み中…'));
@@ -158,7 +131,7 @@
     });
   }
 
-  document.getElementById('pwchange').onclick = function () { if (!busy) changeForm(); };
+  document.getElementById('pwchange').onclick = function () { if (!busy) requestForm(); };
   document.getElementById('logout').onclick = function () {
     if (busy) return;
     busy = true; epoch++;                       // 進行中の読み込みの応答はもう使わない
@@ -167,7 +140,7 @@
     api({ action: 'logout', session: s }, function (r) {
       busy = false;
       if (!r.ok) { clear(); setHeader(true); add(app, add(el('div', 'card'), msgBox('ログアウトできませんでした。もう一度「ログアウト」を押してください。', 'err'))); return; }
-      session = ''; who = ''; loginForm('ログアウトしました。', 'ok');
+      session = ''; loginForm('ログアウトしました。', 'ok');
     });
   };
 

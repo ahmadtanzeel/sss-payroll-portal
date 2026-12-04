@@ -1,7 +1,7 @@
 /**
  * 給与ポータル API（Google Apps Script の Web アプリ。画面は GitHub Pages）
  *  - 入口は doPost だけ。本文は JSON（Content-Type: text/plain で送られてくる）
- *  - 開くのは「ポータル用データ」スプレッドシートだけ（00_env.gs の DATA_ID。00_env.gs はリポジトリに入れない）
+ *  - ポータル用データと、認証時に講師マスタの認証用列を読む（マスタIDはスクリプトプロパティ）
  *  - パスワードは PBKDF2-HMAC-SHA256（講師ごとのソルト・反復回数を記録）。トークンは SHA-256 のハッシュだけを保存
  *  - 重い計算（PBKDF2）・メール送信はロックの外。状態の確認と書き込みは、ロックの中でまとめて行う（確認→書き込みの間に他の処理を挟まない）
  *  - 「資格情報の版」：パスワードを設定・変更するたびに作り直す使い捨てのID。セッションと設定リンクは発行時の版を持ち、違えば無効
@@ -17,8 +17,10 @@ const PBKDF2_ITER = 100000;        // GAS での実測：30万回で約4秒の�
 const PBKDF2_MIN = 10000, PBKDF2_MAX = 1000000;
 const FAIL_FREE = 4;               // ここまでの失敗は待ち時間なし。以後 1・2・4・8・15分と段階的に待つ（待ち時間中は数えず、延長しない）
 const PW_MIN = 12;
-const PER_USER_LINKS_PER_HOUR = 3;
-const GLOBAL_LINKS_PER_10MIN = 40;
+const PER_ADDRESS_LINKS_PER_HOUR = 3;
+const LINK_COOLDOWN_MS = 60000;
+const SETUP_QUEUE_TTL_MS = 5 * 60000;
+const GLOBAL_LINK_REQUESTS_PER_10MIN = 40;
 const GLOBAL_LOGINS_PER_10MIN = 150;
 const MAIL_RESERVE = 50;
 const LOG_KEEP_DAYS = 180;
@@ -29,16 +31,17 @@ const P_HEAD = {
   '速報': ['講師ID', '対象月', '内容', '集計時点'],
   '認証': ['種類', 'ハッシュ', '講師ID', 'メールのハッシュ', '発行', '期限', '状態', '最終利用', '世代', 'パスワードの版'],
   'パスワード': ['講師ID', 'ソルト', 'ハッシュ', '反復回数', '版', '世代', '設定日時', '失敗回数', 'ロック期限'],
-  '送信': ['日時', '講師ID'],
+  '送信': ['日時', '講師ID', '宛先のハッシュ'],
+  '資格情報の世代': ['講師ID', '世代', '日時', '理由'],
+  'リンク受付': ['日時', 'メールのハッシュ'],
   'ログ': ['日時', '講師ID', '操作'],
   '設定': ['項目', '値', '説明']
 };
 const R = (code, message, extra) => Object.assign({ ok: code === 'OK' || code === 'LINK_SENT', code: code, message: message || '' }, extra || {});
 const MSG = {
-  linkSent: 'ご登録のメールアドレスであれば、パスワード設定用のリンクを送りました。30分以内にメールのリンクを開いてください。届かない場合は数分待ってからもう一度お試しください。',
+  linkSent: 'ご登録のメールアドレスであれば、数分以内にパスワード設定用のリンクをお送りします。メールが届いたら30分以内にリンクを開いてください。届かない場合は数分待ってからもう一度お試しください。',
   badLink: 'リンクの期限が切れているか、すでに使われています。もう一度「パスワードを設定する」からやり直してください。',
   badLogin: 'メールアドレスかパスワードが違います。続けて間違えると、しばらくログインできなくなります。初めての方・お忘れの方は「パスワードを設定する」から。',
-  badCurrent: '今のパスワードが違います。続けて間違えると、しばらく変更できなくなります。',
   relogin: 'ログインの期限が切れました。もう一度ログインしてください。',
   busy: '混み合っています。少し待ってからもう一度お試しください。',
   stop: '現在メンテナンス中です。しばらくしてからお試しください。',
@@ -62,12 +65,11 @@ function doPost(e) {
       case 'setPassword': return json_(setPassword_(s(req.token), s(req.password)));
       case 'login': return json_(login_(s(req.email), s(req.password)));
       case 'data': return json_(data_(s(req.session)));
-      case 'changePassword': return json_(changePassword_(s(req.session), s(req.current), s(req.password)));
       case 'logout': return json_(logout_(s(req.session)));
       default: return json_(R('ERROR', MSG.error));
     }
-  } catch (err) {
-    console.error(String(err && err.stack || err));   // 実行ログ（管理者だけが見られる）。本文やパスワードは出さない
+  } catch (_) {
+    console.error('ポータルAPIの処理に失敗');
     return json_(R('ERROR', MSG.error));
   }
 }
@@ -78,42 +80,111 @@ function json_(obj) {
 
 // ======================= 各操作 =======================
 
-/** パスワード設定用リンク（初回・お忘れ）。登録の有無・上限・送信の成否にかかわらず同じ返事 */
+/** 登録宛先は配送側の宛先別枠で制限し、それ以外の受付記録には全体枠を使う。 */
 function requestSetup_(email) {
   const mail = normEmail_(email);
-  if (!mail) return R('INVALID', 'メールアドレスの形を確認してください。');
-  if (!countUp_('links', 600, GLOBAL_LINKS_PER_10MIN)) return R('LINK_SENT', MSG.linkSent);
-  const res = withLock_(() => {
-    const book = book_();
-    if (stopped_(book)) return R('STOP', MSG.stop);
-    const user = findUserByEmail_(book, mail);
-    if (!user) return R('LINK_SENT', MSG.linkSent);
-    const sent = book.getSheetByName('送信');
-    const hourAgo = Date.now() - 3600000;
-    const recent = sent.getDataRange().getValues().slice(1).filter(r => String(r[1]) === user.id && time_(r[0]) > hourAgo).length;
-    if (recent >= PER_USER_LINKS_PER_HOUR || MailApp.getRemainingDailyQuota() <= MAIL_RESERVE) { log_(book, user.id, '設定リンク（上限）'); return R('LINK_SENT', MSG.linkSent); }
-    const url = String(setting_(book, 'ポータルURL')).trim();
-    if (!/^https:\/\/[\w.-]+(\/[\w.\/-]*)?$/.test(url)) { log_(book, user.id, '設定リンク（URL未設定）'); return R('LINK_SENT', MSG.linkSent); }
-    const pw = passwordRow_(book, user.id);
-    const token = newToken_();
-    // 発行時の資格情報の版を記録 → 先に別のリンクで設定・変更されたら、このリンクは使えない
-    book.getSheetByName('認証').appendRow(['setup', hash_(token), user.id, hash_(user.email), new Date(), new Date(Date.now() + SETUP_LINK_MIN * 60000), '有効', '', user.gen, pw ? pw.version : 'none']);
-    sent.appendRow([new Date(), user.id]);
-    return R('LINK_SENT', MSG.linkSent, { send: { to: user.email, name: user.name, id: user.id, link: url.replace(/\/?$/, '/') + '#t=' + token } });
+  try {
+    withLock_(() => {
+      const book = book_();
+      if (!blockedEmails_(book).size || stopped_(book)) return;
+      const queue = book.getSheetByName('リンク受付');
+      const user = mail && findUserByEmail_(book, mail);
+      const now = Date.now();
+      if (!user) {
+        if (countUpLocked_('links', 600, GLOBAL_LINK_REQUESTS_PER_10MIN)) queue.appendRow([new Date(now), '']);
+        return;
+      }
+      const mailHash = hash_(user.email);
+      const pending = queue.getDataRange().getValues().slice(1);
+      if (!pending.some(r => r[1] === mailHash && time_(r[0]) > now - SETUP_QUEUE_TTL_MS)) {
+        queue.appendRow([new Date(now), mailHash]);
+      }
+    });
+  } catch (_) {
+    console.error('設定リンクの受付に失敗');
+  }
+  return R('LINK_SENT', MSG.linkSent);
+}
+
+/** 設定リンクの送信トリガー。受付行をロック中に取り出し、次回の実行と重複させない。 */
+function sendSetupLinks() {
+  const pending = withLock_(() => {
+    const sh = book_().getSheetByName('リンク受付');
+    const count = sh.getLastRow() - 1;
+    if (count <= 0) return [];
+    const range = sh.getRange(2, 1, count, 2);
+    const rows = range.getValues();
+    range.clearContent();
+    return rows;
   });
-  if (!res.send) return res;
+  if (!Array.isArray(pending)) return;
+  for (const [queued, mailHash] of pending) {
+    if (!mailHash || !(time_(queued) > Date.now() - SETUP_QUEUE_TTL_MS)) continue;
+    try {
+      const delivery = withLock_(() => reserveSetupLink_(mailHash, queued));
+      if (delivery && delivery.link) deliverSetupLink_(delivery);
+    } catch (_) {
+      console.error('設定リンクの処理に失敗');
+    }
+  }
+}
+
+/** 送信枠を先に永続化し、同時実行や送信失敗時にも上限を守る。 */
+function reserveSetupLink_(mailHash, queued) {
+  const book = book_();
+  if (stopped_(book) || time_(queued) <= cutoff_(book, '設定リンク一括失効') || cutoff_(book, '全セッション無効化') === Infinity) return null;
+  const users = users_(book);
+  const user = users.find(u => u.active && hash_(u.email) === mailHash);
+  if (!user) return null;
+  const now = Date.now();
+  const sent = book.getSheetByName('送信');
+  const addressHash = hash_(emailKey_(user.email));
+  const recent = recentSetupSends_(book, sent, users, now, addressHash);
+  if (recent.length >= PER_ADDRESS_LINKS_PER_HOUR ||
+      recent.some(r => time_(r[0]) > now - LINK_COOLDOWN_MS) ||
+      MailApp.getRemainingDailyQuota() <= MAIL_RESERVE) return null;
+  const url = String(setting_(book, 'ポータルURL')).trim();
+  if (!/^https:\/\/[\w.-]+(\/[\w.\/-]*)?$/.test(url)) return null;
+  const version = credentialVersion_(book, user);
+  const token = newToken_();
+  sent.appendRow([new Date(now), user.id, addressHash]);
+  book.getSheetByName('認証').appendRow(['setup', hash_(token), user.id, mailHash, new Date(now),
+    new Date(now + SETUP_LINK_MIN * 60000), '有効', '', user.gen, version]);
+  return { to: user.email, name: user.name, id: user.id, link: url.replace(/\/?$/, '/') + '#t=' + token };
+}
+
+/** 旧履歴は同時刻・同一IDの設定リンクで宛先を裏付けられるときだけ移行する。 */
+function recentSetupSends_(book, sent, users, now, addressHash) {
+  const rows = sent.getDataRange().getValues().slice(1);
+  const auth = rows.some(r => !r[2] && time_(r[0]) > now - 3600000)
+    ? book.getSheetByName('認証').getDataRange().getValues().slice(1) : [];
+  const addresses = new Map(auth.length ? users.filter(u => emailKey_(u.email))
+    .map(u => [hash_(u.email), hash_(emailKey_(u.email))]) : []);
+  return rows.filter((r, i) => {
+    const issued = time_(r[0]);
+    if (!(issued > now - 3600000)) return false;
+    let key = String(r[2] || '');
+    if (!key) {
+      const links = auth.filter(a => a[0] === 'setup' && String(a[2]) === String(r[1]) && time_(a[4]) === issued);
+      if (links.length === 1) key = addresses.get(links[0][3]) || '';
+      if (key) sent.getRange(i + 2, 3).setValue(key);
+    }
+    return !key || key === addressHash;  // 宛先が分からない履歴はすべての宛先枠で数える
+  });
+}
+
+function deliverSetupLink_(delivery) {
   try {
     MailApp.sendEmail({
-      to: res.send.to,
+      to: delivery.to,
       subject: '【SSS Education】給与ポータルのパスワード設定',
-      body: `${res.send.name} 様\n\n給与ポータルのパスワード設定用リンクです（30分間・1回だけ有効）。\n\n${res.send.link}\n\n` +
+      body: `${delivery.name} 様\n\n給与ポータルのパスワード設定用リンクです（30分間・1回だけ有効）。\n\n${delivery.link}\n\n` +
             'リンクを開き、新しいパスワードを決めて「設定する」を押してください。設定すると、そのままログインします。\n' +
             '心当たりがない場合は、このメールを削除してください（何も起きません）。\n\nSSS Education 事務局',
       name: 'SSS Education 事務局'
     });
-    safeLog_(res.send.id, '設定リンク送信');
-  } catch (e) { safeLog_(res.send.id, '設定リンク送信失敗'); }
-  return R('LINK_SENT', MSG.linkSent);
+    safeLog_(delivery.id, '設定リンク送信');
+  } catch (e) { safeLog_(delivery.id, '設定リンク送信失敗'); }
 }
 
 /** 設定用リンク＋新しいパスワード → 保存してログイン */
@@ -151,13 +222,14 @@ function setupLink_(book, token) {
   const sh = book.getSheetByName('認証');
   const values = sh.getDataRange().getValues();
   const h = hash_(token);
+  const cuts = ['全セッション無効化', '設定リンク一括失効'].map(key => cutoff_(book, key));
   for (let i = 1; i < values.length; i++) {
     const r = values[i];
     if (r[0] !== 'setup' || r[1] !== h) continue;
     const user = findUserById_(book, String(r[2]));
-    const pw = user ? passwordRow_(book, user.id) : null;
-    const curVersion = pw ? pw.version : 'none';
-    const ok = r[6] === '有効' && time_(r[5]) > Date.now() && user && hash_(user.email) === r[3] && genOf_(r[8]) === user.gen && String(r[9]) === curVersion;
+    const curVersion = user ? credentialVersion_(book, user) : '';
+    const issued = time_(r[4]);
+    const ok = isFinite(issued) && !cuts.some(cut => issued <= cut) && r[6] === '有効' && time_(r[5]) > Date.now() && user && issued >= user.masterChanged && hash_(user.email) === r[3] && genOf_(r[8]) === user.gen && String(r[9]) === curVersion;
     if (!ok) { if (r[6] === '有効') sh.getRange(i + 1, 7, 1, 2).setValues([['無効', new Date()]]); return null; }
     return { row: i + 1, user: user };
   }
@@ -169,42 +241,54 @@ function login_(email, password) {
   const mail = normEmail_(email);
   if (!mail || !password || password.length > 128) return R('BAD_LOGIN', MSG.badLogin);
   if (!countUp_('logins', 600, GLOBAL_LOGINS_PER_10MIN)) return R('BUSY', MSG.busy);
-  // 1) 読むだけ（ロックなし）
-  const book = book_();
-  if (stopped_(book)) return R('STOP', MSG.stop);
-  const user = findUserByEmail_(book, mail);
-  const pw = user ? passwordRow_(book, user.id) : null;
-  const usable = !!(pw && pw.gen === user.gen && !(pw.lockUntil > Date.now()));
-  // 2) ハッシュの計算（登録が無い・待ち時間中でも同じだけ計算して、時間で見分けにくく）
-  const got = bytesToHex_(pbkdf2Sha256_(utf8Bytes_(password), usable ? hexToBytes_(pw.salt) : randomBytes_(16), usable ? pw.iter : PBKDF2_ITER));
-  const match = usable && safeEqualHex_(got, pw.hash);
-  // 反復回数の引き上げが要るなら、その計算もロックの外で
+  const pre = withLock_(() => loginState_(mail));
+  if (pre.code) return pre;
+  const { user, pw } = pre;
+  const usable = Boolean(user && pw && pw.gen === user.gen && pw.lockUntil <= Date.now());
+  const dummySalt = randomBytes_(16);
+  const iter = usable ? pw.iter : PBKDF2_ITER;
+  const got = bytesToHex_(pbkdf2Sha256_(utf8Bytes_(password), usable ? hexToBytes_(pw.salt) : dummySalt, iter));
+  // 現行より少ない反復回数の旧ハッシュも、ダミー計算で差を縮める。
+  if (iter < PBKDF2_ITER) pbkdf2Sha256_(utf8Bytes_(password), dummySalt, PBKDF2_ITER - iter);
+  const equal = safeEqualHex_(got, usable ? pw.hash : '0'.repeat(64));
+  const match = usable && equal;
   let upgrade = null;
-  if (match && pw.iter < PBKDF2_ITER) { const s = randomBytes_(16); upgrade = { salt: bytesToHex_(s), hash: bytesToHex_(pbkdf2Sha256_(utf8Bytes_(password), s, PBKDF2_ITER)) }; }
-  // 3) 結果の記録（ロックの中で状態をもう一度確認。待ち時間中・状態が変わっていたら何も変えない）
+  if (match && iter < PBKDF2_ITER) {
+    upgrade = { salt: bytesToHex_(dummySalt), hash: bytesToHex_(pbkdf2Sha256_(utf8Bytes_(password), dummySalt, PBKDF2_ITER)) };
+  }
   return withLock_(() => {
-    const b = book_();
-    if (stopped_(b)) return R('STOP', MSG.stop);
-    if (!usable) { if (user) log_(b, user.id, pw && pw.lockUntil > Date.now() ? 'ログイン（待ち時間中）' : 'ログイン（未設定）'); return R('BAD_LOGIN', MSG.badLogin); }
-    const u = findUserById_(b, user.id);
-    const cur = passwordRow_(b, user.id);
-    if (!u || u.email !== user.email || u.gen !== user.gen || !cur || cur.version !== pw.version || cur.gen !== u.gen || cur.hash !== pw.hash) return R('BAD_LOGIN', MSG.badLogin);
-    if (cur.lockUntil > Date.now()) { log_(b, user.id, 'ログイン（待ち時間中）'); return R('BAD_LOGIN', MSG.badLogin); }
-    if (!match) { recordFailure_(b, cur, user.id, 'ログイン失敗'); return R('BAD_LOGIN', MSG.badLogin); }
-    const sh = b.getSheetByName('パスワード');
+    const current = loginState_(mail);
+    if (current.code) return current;
+    const { book, user: u, pw: cur } = current;
+    const unchanged = usable && u && u.id === user.id && u.gen === user.gen &&
+      cur && cur.version === pw.version && cur.gen === u.gen && cur.hash === pw.hash && cur.lockUntil <= Date.now();
+    const sh = book.getSheetByName('パスワード');
+    if (!unchanged || !match) {
+      if (unchanged) recordFailure_(book, cur);
+      else sh.getRange(2, 11, 1, 2).setValues([[0, '']]);  // K2:L2 はダミーの書き込み先
+      log_(book, unchanged ? u.id : '', 'ログイン失敗');
+      return R('BAD_LOGIN', MSG.badLogin);
+    }
     if (cur.fails || cur.lockUntil) sh.getRange(cur.row, 8, 1, 2).setValues([[0, '']]);
-    if (upgrade) sh.getRange(cur.row, 2, 1, 3).setValues([[upgrade.salt, upgrade.hash, PBKDF2_ITER]]);   // 版は変えない＝他の端末のログインはそのまま
-    log_(b, user.id, 'ログイン');
-    return R('OK', '', { session: newSession_(b, u, cur.version) });
+    if (upgrade) sh.getRange(cur.row, 2, 1, 3).setValues([[upgrade.salt, upgrade.hash, PBKDF2_ITER]]);
+    log_(book, u.id, 'ログイン');
+    return R('OK', '', { session: newSession_(book, u, cur.version) });
   });
 }
 
+function loginState_(mail) {
+  const book = book_();
+  if (stopped_(book)) return R('STOP', MSG.stop);
+  const user = cutoff_(book, '全セッション無効化') === Infinity ? null : findUserByEmail_(book, mail);
+  const pw = passwordRow_(book, user ? user.id : '');
+  return { book, user, pw: user && currentPassword_(pw, user) ? pw : null };
+}
+
 /** 失敗の記録：FAIL_FREE 回を超えたら 1・2・4・8・15分の待ち時間（ロックの中で呼ぶ） */
-function recordFailure_(book, cur, id, label) {
+function recordFailure_(book, cur) {
   const fails = cur.fails + 1;
   const waitMin = fails > FAIL_FREE ? Math.min(15, Math.pow(2, fails - FAIL_FREE - 1)) : 0;
   book.getSheetByName('パスワード').getRange(cur.row, 8, 1, 2).setValues([[fails, waitMin ? new Date(Date.now() + waitMin * 60000) : '']]);
-  log_(book, id, waitMin ? `${label}（${waitMin}分待ち）` : label);
 }
 
 /** 自分の明細（セッションの講師IDの行だけ） */
@@ -236,36 +320,6 @@ function data_(session) {
   });
 }
 
-/** ログイン中のパスワード変更（他の端末のログインは無効になる）。今のパスワードの誤りもログインと同じ待ち時間 */
-function changePassword_(session, current, password) {
-  if (!validTokenShape_(session)) return R('RELOGIN', MSG.relogin, { relogin: true });
-  const book = book_();
-  if (stopped_(book)) return R('STOP', MSG.stop);
-  const me = sessionUser_(book, session);
-  if (!me) return R('RELOGIN', MSG.relogin, { relogin: true });
-  const policy = passwordProblem_(password, me.email);
-  if (policy) return R('POLICY', policy);
-  const pw = passwordRow_(book, me.id);
-  if (!pw) return R('RELOGIN', MSG.relogin, { relogin: true });
-  if (pw.lockUntil > Date.now() || !current || current.length > 128) return R('BAD_CURRENT', MSG.badCurrent);
-  const got = bytesToHex_(pbkdf2Sha256_(utf8Bytes_(current), hexToBytes_(pw.salt), pw.iter));
-  const match = safeEqualHex_(got, pw.hash);
-  let next = null;
-  if (match) { const s = randomBytes_(16); next = { salt: bytesToHex_(s), hash: bytesToHex_(pbkdf2Sha256_(utf8Bytes_(password), s, PBKDF2_ITER)) }; }
-  return withLock_(() => {
-    const b = book_();
-    if (stopped_(b)) return R('STOP', MSG.stop);
-    const u = sessionUser_(b, session);
-    const cur = passwordRow_(b, me.id);
-    if (!u || !cur || cur.version !== pw.version || cur.hash !== pw.hash) return R('RELOGIN', MSG.relogin, { relogin: true });
-    if (cur.lockUntil > Date.now()) return R('BAD_CURRENT', MSG.badCurrent);
-    if (!match) { recordFailure_(b, cur, u.id, 'パスワード変更失敗'); return R('BAD_CURRENT', MSG.badCurrent); }
-    const version = savePassword_(b, u, next.salt, next.hash);
-    log_(b, u.id, 'パスワード変更');
-    return R('OK', '', { session: newSession_(b, u, version) });
-  });
-}
-
 function logout_(session) {
   if (!validTokenShape_(session)) return R('OK');
   return withLock_(() => {
@@ -293,11 +347,37 @@ function nightlyCleanup() {
   });
 }
 
+/** 管理者用：既存の設定リンクと受付待ちを一括で失効させる。 */
+function revokeAllSetupLinks() {
+  adminOnly_();
+  const result = withLock_(() => {
+    const book = book_();
+    setSetting_(book, '設定リンク一括失効', new Date());
+    const queue = book.getSheetByName('リンク受付');
+    const pending = queue.getLastRow() - 1;
+    if (pending > 0) queue.getRange(2, 1, pending, 2).clearContent();
+    const sh = book.getSheetByName('認証');
+    const rows = sh.getDataRange().getValues().slice(1);
+    const now = new Date();
+    const states = rows.map(r => r[0] === 'setup' && r[6] === '有効' ? ['無効', now] : r.slice(6, 8));
+    if (states.length) sh.getRange(2, 7, states.length, 2).setValues(states);
+    return { count: rows.filter(r => r[0] === 'setup' && r[6] === '有効').length };
+  });
+  if (result.code === 'BUSY') throw new Error(MSG.busy);
+  return result;
+}
+
 /** 管理者がエディタから1回実行：権限の許可・見出しの確認・毎晩の掃除トリガー・計算時間の測定 */
 function setupCheck() {
   adminOnly_();
-  CacheService.getScriptCache().remove('headers-ok');
+  CacheService.getScriptCache().remove('headers-ok-v3');
   const book = book_();
+  masterUsers_();
+  if (book.getSheetByName('パスワード').getMaxColumns() < 12) throw new Error('パスワードタブにはL列まで必要');
+  if (!blockedEmails_(book).size) throw new Error('拒否アドレスが未設定');
+  if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'sendSetupLinks')) {
+    ScriptApp.newTrigger('sendSetupLinks').timeBased().everyMinutes(1).create();
+  }
   if (!ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === 'nightlyCleanup')) {
     ScriptApp.newTrigger('nightlyCleanup').timeBased().atHour(3).everyDays(1).inTimezone('Asia/Tokyo').create();
   }
@@ -311,14 +391,14 @@ function book_() {
   if (!/^[\w-]{20,}$/.test(DATA_ID)) throw new Error('DATA_ID が未設定');
   const book = SpreadsheetApp.openById(DATA_ID);
   const cache = CacheService.getScriptCache();
-  if (cache.get('headers-ok') === '1') return book;   // 見出しの確認は10分に1回（速さのため）
+  if (cache.get('headers-ok-v3') === '1') return book;   // 見出しの確認は10分に1回（速さのため）
   Object.keys(P_HEAD).forEach(tab => {
     const sh = book.getSheetByName(tab);
     if (!sh) throw new Error('タブが無い：' + tab);
     const got = sh.getRange(1, 1, 1, P_HEAD[tab].length).getValues()[0].map(String);
     if (got.join('|') !== P_HEAD[tab].join('|')) throw new Error('見出しが違う：' + tab);
   });
-  cache.put('headers-ok', '1', 600);
+  cache.put('headers-ok-v3', '1', 600);
   return book;
 }
 
@@ -327,28 +407,125 @@ function setting_(book, key) {
   return row ? row[1] : '';
 }
 
+function setSetting_(book, key, value) {
+  const sheet = book.getSheetByName('設定');
+  const rows = sheet.getDataRange().getValues();
+  const matches = rows.flatMap((r, i) => String(r[0]).trim() === key ? [i + 1] : []);
+  if (!matches.length) sheet.appendRow([key, value, '管理関数で更新']);
+  else matches.forEach(row => sheet.getRange(row, 2).setValue(value));
+}
+
 function stopped_(book) {
   return String(setting_(book, '停止')).trim() === 'はい';
 }
 
 function normEmail_(s) {
   const m = String(s || '').trim().toLowerCase();
-  return m.length <= 200 && /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(m) ? m : '';
+  return m.length <= 200 &&
+    /^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(m) ? m : '';
 }
 
 /** 世代：1以上の整数だけ。それ以外は 0（＝無効） */
 function genOf_(v) {
   const n = Number(v);
-  return Number.isInteger(n) && n >= 1 ? n : 0;
+  return Number.isSafeInteger(n) && n >= 1 ? n : 0;
 }
 
-/** 利用者。ID かメールが重複している人・世代が不正な人は、安全のため無効として扱う */
+// エイリアスの同一視は拒否判定と送信枠に使う。本人確認と配送は登録された宛先を使う。
+function emailKey_(email) {
+  const mail = normEmail_(email);
+  if (!mail) return '';
+  const [local, domain] = mail.split('@');
+  const base = local.split('+')[0].replace(/\./g, '');
+  return base ? base + '@' + domain : '';
+}
+
+function masterUsers_() {
+  const id = String(PropertiesService.getScriptProperties().getProperty('PAYROLL_MASTER_ID') || '').trim();
+  if (!/^[\w-]{20,}$/.test(id) || id === DATA_ID) throw new Error('講師マスタの設定が不正');
+  const sh = SpreadsheetApp.openById(id).getSheetByName('講師マスタ');
+  if (!sh) throw new Error('講師マスタが見つからない');
+  const [head, ...rows] = sh.getRange(1, 1, Math.max(sh.getLastRow(), 1), sh.getLastColumn()).getValues();
+  if (head[0] !== '講師ID' || head[2] !== 'メールアドレス' || head[4] !== 'ステータス') {
+    throw new Error('講師マスタの見出しが不正');
+  }
+  const dates = ['在籍開始', '状態変更日時', 'ステータス変更日時']
+    .map(name => head.indexOf(name)).filter(i => i >= 0);
+  const endCol = head.indexOf('在籍終了');
+  const now = Date.now();
+  return rows.filter(r => String(r[0]).trim()).map(r => ({
+    id: String(r[0]).trim(), email: normEmail_(r[2]), status: String(r[4]).trim(),
+    ended: time_(r[endCol]) <= now,
+    changed: Math.max(-Infinity, ...dates.map(i => time_(r[i])).filter(Number.isFinite))
+  }));
+}
+
+function blockedEmails_(book) {
+  const props = PropertiesService.getScriptProperties();
+  const keys = values => values.flatMap(value => String(value || '').split(/[\s,;]+/)).map(emailKey_).filter(Boolean);
+  const configured = keys(book.getSheetByName('設定').getDataRange().getValues()
+    .filter(r => String(r[0]).trim() === '拒否アドレス').map(r => r[1]));
+  if (!configured.length) return new Set();
+  const envAdmins = typeof ADMIN_EMAILS !== 'undefined' && Array.isArray(ADMIN_EMAILS) ? ADMIN_EMAILS : [];
+  return new Set([...configured, ...keys([
+    props.getProperty('PORTAL_BLOCKED_EMAILS'), props.getProperty('ADMIN_EMAILS'), ...envAdmins
+  ])]);
+}
+
+// 非在籍を観測した世代は台帳に失効を残す。マスタが在籍へ戻っても旧世代は使えない。
+function credentialFloors_(book, rows, master) {
+  const sheet = book.getSheetByName('資格情報の世代');
+  const floors = new Map();
+  for (const [id, value, , reason] of sheet.getDataRange().getValues().slice(1)) {
+    const gen = genOf_(value);
+    if (gen >= (floors.get(String(id))?.gen || 1)) floors.set(String(id), { gen, reason });
+  }
+  const liveById = new Map(master.map(u => [u.id, u]));
+  const rowIds = new Set(rows.map(u => u.id));
+  const revoke = (id, gen, reason) => {
+    if (!genOf_(gen + 1)) throw new Error('資格情報の世代を更新できません');
+    sheet.appendRow([id, gen + 1, new Date(), reason]);
+    floors.set(id, { gen: gen + 1, reason });
+  };
+  for (const u of rows) {
+    if (!u.active || !u.gen || (floors.get(u.id)?.gen || 0) > u.gen) continue;
+    const live = liveById.get(u.id);
+    if (!live) revoke(u.id, u.gen, '講師マスタから削除');
+    else if (live.status !== '在籍') revoke(u.id, u.gen, '在籍終了');
+    else if (live.email !== u.email) revoke(u.id, u.gen, '宛先変更');
+  }
+  for (const [id, entry] of floors) {
+    if (!rowIds.has(id) && !['同期行削除', '同期で削除'].includes(entry.reason)) revoke(id, entry.gen, '同期行削除');
+  }
+  return floors;
+}
+
+/** 同期行と現在のマスタが一致し、双方でID・正規化宛先が一意な場合だけ許可する。 */
 function users_(book) {
+  let master;
+  try { master = masterUsers_(); }
+  catch (_) { console.error('講師マスタの照合に失敗'); return []; }
+  const blocked = blockedEmails_(book);
   const rows = book.getSheetByName('利用者').getDataRange().getValues().slice(1).filter(r => r[0])
-    .map(r => ({ id: String(r[0]).trim(), name: String(r[1]).trim(), email: String(r[2]).trim().toLowerCase(), active: r[3] === '有効', gen: genOf_(r[4]) }));
-  const count = {};
-  rows.forEach(u => { count['i:' + u.id] = (count['i:' + u.id] || 0) + 1; count['m:' + u.email] = (count['m:' + u.email] || 0) + 1; });
-  return rows.map(u => Object.assign(u, { active: u.active && u.gen > 0 && !!normEmail_(u.email) && count['i:' + u.id] === 1 && count['m:' + u.email] === 1 }));
+    .map(r => ({ id: String(r[0]).trim(), name: String(r[1]).trim(), email: normEmail_(r[2]), active: r[3] === '有効', gen: genOf_(r[4]) }));
+  const floors = credentialFloors_(book, rows, master);
+  const count = new Map();
+  for (const [scope, list] of [['master', master], ['portal', rows]]) {
+    for (const u of list) {
+      for (const key of [scope + ':i:' + u.id, scope + ':m:' + emailKey_(u.email)]) {
+        count.set(key, (count.get(key) || 0) + 1);
+      }
+    }
+  }
+  const byId = new Map(master.map(u => [u.id, u]));
+  return rows.map(u => {
+    const key = emailKey_(u.email);
+    const live = byId.get(u.id);
+    const unique = ['master', 'portal'].every(scope =>
+      count.get(scope + ':i:' + u.id) === 1 && count.get(scope + ':m:' + key) === 1);
+    return Object.assign(u, { masterChanged: live?.changed, active: Boolean(blocked.size && u.active && u.gen && u.gen === floors.get(u.id)?.gen && key && !blocked.has(key) &&
+      unique && live && live.status === '在籍' && !live.ended && live.email === u.email) });
+  });
 }
 
 function findUserByEmail_(book, mail) {
@@ -372,7 +549,16 @@ function passwordRow_(book, id) {
   const lock = time_(r[8]);
   const fails = Number(r[7]);
   return { row: i + 1, salt: String(r[1]), hash: String(r[2]), iter: iter, version: String(r[4]), gen: genOf_(r[5]),
-           fails: Number.isInteger(fails) && fails >= 0 ? fails : 0, lockUntil: isFinite(lock) ? lock : 0 };
+           created: time_(r[6]), fails: Number.isInteger(fails) && fails >= 0 ? fails : 0, lockUntil: isFinite(lock) ? lock : 0 };
+}
+
+function currentPassword_(pw, user) {
+  return pw && pw.gen === user.gen && (user.masterChanged === -Infinity || pw.created >= user.masterChanged);
+}
+
+function credentialVersion_(book, user) {
+  const pw = passwordRow_(book, user.id);
+  return currentPassword_(pw, user) ? pw.version : 'none';
 }
 
 /** パスワードを保存し、新しい資格情報の版（使い捨てのID）を返す。同じIDの行が複数あれば1行にまとめる */
@@ -399,18 +585,23 @@ function newSession_(book, user, version) {
 /** セッションの確認：有効・期限内・一括無効化より後・在籍・メール・世代・資格情報の版が一致 */
 function sessionUser_(book, session) {
   const h = hash_(session);
-  const rows = book.getSheetByName('認証').getDataRange().getValues().filter(r => r[0] === 'session' && r[1] === h);
-  if (rows.length !== 1) return null;
-  const row = rows[0];
+  const sh = book.getSheetByName('認証');
+  const rows = sh.getDataRange().getValues();
+  const i = rows.findIndex(r => r[0] === 'session' && r[1] === h);
+  if (i < 1 || rows.slice(i + 1).some(r => r[0] === 'session' && r[1] === h)) return null;
+  const row = rows[i];
   if (row[6] !== '有効') return null;
   const exp = time_(row[5]), issued = time_(row[4]);
   if (!isFinite(exp) || exp <= Date.now() || !isFinite(issued)) return null;
-  const cut = time_(setting_(book, '全セッション無効化'));
-  if (isFinite(cut) && issued <= cut) return null;
+  const cut = cutoff_(book, '全セッション無効化');
+  if (issued <= cut) return null;
   const user = findUserById_(book, String(row[2]));
-  if (!user || hash_(user.email) !== row[3] || genOf_(row[8]) !== user.gen) return null;
+  if (!user || issued < user.masterChanged || hash_(user.email) !== row[3] || genOf_(row[8]) !== user.gen) {
+    sh.getRange(i + 1, 7).setValue('無効');
+    return null;
+  }
   const pw = passwordRow_(book, user.id);
-  if (!pw || pw.version !== String(row[9]) || pw.gen !== user.gen) return null;
+  if (!currentPassword_(pw, user) || pw.version !== String(row[9])) return null;
   return user;
 }
 
@@ -456,10 +647,23 @@ function prelimRow_(r) {
   } catch (e) { return null; }
 }
 
+function cutoff_(book, key) {
+  const value = setting_(book, key);
+  if (value === '' || value == null) return -Infinity;
+  const time = time_(value);
+  return Number.isFinite(time) ? time : Infinity;
+}
+
 function time_(v) {
-  if (v instanceof Date) return v.getTime();
-  if (v === '' || v == null) return NaN;
-  return new Date(String(v).replace(/-/g, '/')).getTime();
+  if (Object.prototype.toString.call(v) === '[object Date]') return v.getTime();
+  if (typeof v !== 'string') return NaN;
+  const match = v.trim().match(/^(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/i);
+  if (!match) return NaN;
+  const [, year, , month, day, hour = '00', minute = '00', second = '00', fraction = '', zone = '+09:00'] = match;
+  const date = year + '-' + month.padStart(2, '0') + '-' + day.padStart(2, '0');
+  const midnight = new Date(date + 'T00:00:00Z');
+  if (!Number.isFinite(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== date || Number(hour) > 23) return NaN;
+  return Date.parse(date + 'T' + hour + ':' + minute + ':' + second + fraction + zone);
 }
 
 function ymText_(v) {
@@ -500,13 +704,16 @@ function hash_(s) {
 function countUp_(name, windowSec, limit) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) return false;
-  try {
-    const key = name + ':' + Math.floor(Date.now() / 1000 / windowSec);
-    const cache = CacheService.getScriptCache();
-    const n = Number(cache.get(key) || 0) + 1;
-    if (n <= limit + 1) cache.put(key, String(n), windowSec + 60);
-    return n <= limit;
-  } finally { lock.releaseLock(); }
+  try { return countUpLocked_(name, windowSec, limit); }
+  finally { lock.releaseLock(); }
+}
+
+function countUpLocked_(name, windowSec, limit) {
+  const key = name + ':' + Math.floor(Date.now() / 1000 / windowSec);
+  const cache = CacheService.getScriptCache();
+  const n = Number(cache.get(key) || 0) + 1;
+  if (n <= limit + 1) cache.put(key, String(n), windowSec + 60);
+  return n <= limit;
 }
 
 function deleteRowsWhere_(sh, pred) {
@@ -533,5 +740,5 @@ function withLock_(fn) {
 
 function adminOnly_() {
   const who = String(Session.getActiveUser().getEmail() || '').toLowerCase();
-  if (!Array.isArray(ADMIN_EMAILS) || ADMIN_EMAILS.map(x => String(x).toLowerCase()).indexOf(who) === -1) throw new Error('管理者だけが実行できます。');
+  if (!who || !Array.isArray(ADMIN_EMAILS) || ADMIN_EMAILS.map(x => String(x).toLowerCase()).indexOf(who) === -1) throw new Error('管理者だけが実行できます。');
 }

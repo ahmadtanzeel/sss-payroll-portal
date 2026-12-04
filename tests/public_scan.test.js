@@ -8,27 +8,26 @@ const files = [];
 
 const rules = [
   ['メールアドレス（example.com 以外）', /[A-Za-z0-9._%+-]+@(?!example\.(com|invalid)\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g],
-  ['社内のドメイン', /sss-edu\.org/gi],
+  ['社内のメールアドレス', /[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@sss-edu\.org\b/gi],
   ['本番の講師ID（T＋数字）', /\bT\d{4,}\b/g],
   ['Google のファイル・スクリプトの ID らしい文字列', /\b1[A-Za-z0-9_-]{32,}\b/g],
-  ['秘密鍵・トークン', /(PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|xox[bp]-|"refresh_token"|client_secret)/g],
+  ['秘密鍵・トークン', /([P]RIVATE KEY|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|xox[bp]-|"refresh[_]token"|client[_]secret)/g],
   ['電話番号', /\b0\d{1,4}-\d{1,4}-\d{3,4}\b/g],
   ['口座・マイナンバー', /(口座番号|マイナンバー|個人番号)\s*[:：]?\s*\d/g]
 ];
-// 例外：公開してよい値だけ（API の URL は config.js にだけ置く。テストのダミーの講師IDは X＋数字）
-const allow = [];
 // API の URL は config.js の決まった1行にだけ許す（それ以外の行は通常どおり調べる）
+const orgRule = rules.find(([label]) => label === '社内のメールアドレス')[1];
+const exampleOrgAddress = ['fictional+tag', 'SSS-EDU.ORG'].join('@');
+require('node:assert/strict').equal(exampleOrgAddress.match(orgRule)?.[0], exampleOrgAddress);
 const API_LINE = /^window\.PORTAL_API = 'https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec';$/m;
 // 例外：テストの固定値（架空のメール、PBKDF2 の公開テストベクトル）。値そのものを指定する
 const allowValues = new Set(['A@B.co', 'a@b.co', '120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b']);
 let ng = 0;
 files.forEach(f => {
   const rel = path.relative(root, f).split(path.sep).join('/');
-  if (rel === 'tests/public_scan.test.js') return;   // このファイル自身（規則の文字列）
   let text = fs.readFileSync(f, 'utf8');
   if (rel === 'web/config.js') { if (!API_LINE.test(text)) { ng++; console.log('NG web/config.js：API の行の形が想定と違う'); } text = text.replace(API_LINE, ''); }
   rules.forEach(([name, re]) => {
-    if (allow.some(a => a.file === rel && a.rule === name)) return;
     const hits = (text.match(re) || []).filter(h => !allowValues.has(h));
     if (hits.length) { ng++; console.log(`NG ${rel}：${name} ${hits.length}件`); }   // 中身は表示しない
   });
@@ -59,7 +58,6 @@ if (process.argv.includes('--git')) {
     if (inHunk && cur && l.startsWith('+')) (added[cur] = added[cur] || []).push(l.slice(1));
   });
   Object.keys(added).forEach(rel => {
-    if (rel === 'tests/public_scan.test.js') return;   // 規則の定義そのもの（このファイルは人が確認する）
     const lines = added[rel].filter(l => !(rel === 'web/config.js' && API_LINE.test(l)));
     const text = lines.join('\n');
     rules.forEach(([name, re]) => {

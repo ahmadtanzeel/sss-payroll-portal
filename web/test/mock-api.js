@@ -16,7 +16,6 @@
         return reply({ ok: false, code: 'BAD_LOGIN', message: 'メールアドレスかパスワードが違います。（テスト：' + TEST_MAIL + '、パスワードは12文字以上）' });
       case 'data': return reply(b.session === SESSION ? window.PAYROLL_DUMMY.teacherData(0) : { ok: false, relogin: true, message: 'もう一度ログインしてください。' });
       case 'requestSetup': return reply({ ok: true, code: 'LINK_SENT', message: '（テスト）本番では、ここで設定用のリンクがメールで届きます。テストでは送りません。' });
-      case 'changePassword': return reply({ ok: true, code: 'OK', session: SESSION });
       case 'logout': return reply({ ok: true, code: 'OK' });
       default: return reply({ ok: false, message: 'テストでは使えない操作です。' });
     }

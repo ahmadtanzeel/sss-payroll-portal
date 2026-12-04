@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: node tests/pbkdf2.test.js && node tests/api.test.js && node tests/public_scan.test.js
+      - run: node --test "tests/**/*.test.js"
   deploy:
     needs: test
     runs-on: ubuntu-latest
